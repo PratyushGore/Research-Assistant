@@ -4,10 +4,13 @@ import pytest
 from backend.agents.composer.ppt_content import (
     CHART_FIGURE_ID,
     DIAGRAM_FIGURE_ID,
+    _is_title_agenda_bullet,
     build_evidence_pack,
     build_ppt_structured,
+    build_title_slide,
     compute_chart_figure,
     compute_chart_figure_and_notes,
+    compute_claim_verification_summary,
     build_table_slide,
     build_references_slides,
     build_contradictions_slide,
@@ -18,8 +21,11 @@ from backend.agents.composer.ppt_content import (
     validate_diagram_nodes_and_edges,
 )
 from backend.agents.composer.agent import ComposerAgent
+from backend.agents.output_renderer.pptx_renderer import render_pptx
 from backend.schemas.schemas import (
+    CitationResult,
     Claim,
+    ComposerResult,
     ContradictionDetail,
     CoverInfo,
     FindingsPacket,
@@ -28,9 +34,9 @@ from backend.schemas.schemas import (
     OutputType,
     PaperSummary,
     ProjectPresentationInfo,
-    CitationResult,
     SlideSpec,
 )
+from pptx import Presentation
 
 
 class FakeLLM:
@@ -312,7 +318,7 @@ class TestPPTContentLayer:
         mock_llm = FakeLLM(response_text=json_with_bad_claims)
         structured = build_ppt_structured(guided_input, findings, citations, llm=mock_llm)
 
-        lit_slide = next(s for s in structured.slides if "Literature" in s.title)
+        lit_slide = next(s for s in structured.slides if s.layout != "title" and "Literature" in s.title)
         # claim_03 (unverified) and claim_fake_99 (nonexistent) must be dropped
         assert "claim_03" not in lit_slide.claim_ids
         assert "claim_fake_99" not in lit_slide.claim_ids
@@ -787,3 +793,249 @@ class TestPPTContentLayer:
             for b in res_slide.bullets:
                 assert "Built using Python" not in b
                 assert "ChromaDB" not in b
+
+    def test_deck_starts_with_title_slide_matching_cover_title(self):
+        """Every deck must start with exactly one slide of layout 'title' whose title equals cover_info.title."""
+        guided_input, findings, citations = sample_inputs()
+        guided_input.cover_info.title = "Exact User Cover Title"
+
+        # Mock LLM returns slides without a title slide
+        mock_llm = FakeLLM(response_text='{"slides": [{"layout": "agenda", "title": "Agenda", "bullets": ["Overview"]}]}')
+        structured = build_ppt_structured(guided_input, findings, citations, llm=mock_llm)
+
+        assert structured.slides[0].layout == "title"
+        assert structured.slides[0].title == "Exact User Cover Title"
+        assert sum(1 for s in structured.slides if s.layout == "title") == 1
+
+        # Test fallback when cover_info.title is empty string -> uses findings.topic
+        guided_input.cover_info.title = ""
+        findings.topic = "Autonomous Research Agents"
+        structured_topic = build_ppt_structured(guided_input, findings, citations, llm=mock_llm)
+        assert structured_topic.slides[0].layout == "title"
+        assert structured_topic.slides[0].title == "Autonomous Research Agents"
+
+    def test_title_slide_survives_with_no_subtitle(self):
+        """Title slide without subtitle or presenter info has no bullets and survives final filter."""
+        guided_input, findings, citations = sample_inputs()
+        guided_input.cover_info.title = "Bare Title Deck"
+        guided_input.cover_info.subtitle = None
+        guided_input.cover_info.authors = []
+        guided_input.cover_info.institution = None
+        guided_input.cover_info.date = None
+
+        mock_llm = FakeLLM(response_text='{"slides": [{"layout": "agenda", "title": "Agenda", "bullets": ["Overview"]}]}')
+        structured = build_ppt_structured(guided_input, findings, citations, llm=mock_llm)
+
+        assert structured.slides[0].layout == "title"
+        assert structured.slides[0].title == "Bare Title Deck"
+        assert structured.slides[0].bullets == []
+        assert "Presentation: Bare Title Deck." in structured.slides[0].notes
+
+    def test_exactly_one_title_slide_when_llm_returns_zero_one_or_two(self):
+        """Ignore or replace any title-layout slide from LLM; ensure exactly 1 title slide."""
+        guided_input, findings, citations = sample_inputs()
+        user_title = guided_input.cover_info.title
+
+        # Zero title slides from LLM
+        json_zero = '{"slides": [{"layout": "agenda", "title": "Agenda", "bullets": ["A", "B"]}]}'
+        deck_zero = build_ppt_structured(guided_input, findings, citations, llm=FakeLLM(response_text=json_zero))
+        assert sum(1 for s in deck_zero.slides if s.layout == "title") == 1
+        assert deck_zero.slides[0].layout == "title"
+        assert deck_zero.slides[0].title == user_title
+
+        # One title slide from LLM with rewritten title
+        json_one = '{"slides": [{"layout": "title", "title": "LLM Rewritten Title", "bullets": ["LLM Sub"]}, {"layout": "agenda", "title": "Agenda", "bullets": ["A", "B"]}]}'
+        deck_one = build_ppt_structured(guided_input, findings, citations, llm=FakeLLM(response_text=json_one))
+        assert sum(1 for s in deck_one.slides if s.layout == "title") == 1
+        assert deck_one.slides[0].layout == "title"
+        assert deck_one.slides[0].title == user_title
+        assert "LLM Rewritten Title" not in [s.title for s in deck_one.slides]
+
+        # Two title slides from LLM
+        json_two = '{"slides": [{"layout": "title", "title": "Title 1", "bullets": ["Sub 1"]}, {"layout": "title", "title": "Title 2", "bullets": ["Sub 2"]}, {"layout": "agenda", "title": "Agenda", "bullets": ["A", "B"]}]}'
+        deck_two = build_ppt_structured(guided_input, findings, citations, llm=FakeLLM(response_text=json_two))
+        assert sum(1 for s in deck_two.slides if s.layout == "title") == 1
+        assert deck_two.slides[0].layout == "title"
+        assert deck_two.slides[0].title == user_title
+
+    def test_subtitle_fallback_uses_only_existing_cover_fields(self):
+        """Subtitle fallback joins only whichever of authors, institution and date exist."""
+        findings = FindingsPacket(topic="Test Topic", summaries=[], claims=[])
+
+        # A. All fields exist
+        cover_all = CoverInfo(
+            title="T",
+            subtitle=None,
+            authors=["Alice", "Bob"],
+            institution="MIT",
+            date="2026-10-06",
+        )
+        slide_all = build_title_slide(cover_all, findings)
+        assert slide_all.bullets == ["Alice, Bob | MIT | 2026-10-06"]
+        assert "Presenter: Alice, Bob | MIT | 2026-10-06." in slide_all.notes
+
+        # B. Only authors and date
+        cover_ad = CoverInfo(
+            title="T",
+            subtitle=None,
+            authors=["Alice"],
+            institution=None,
+            date="2026-10-06",
+        )
+        slide_ad = build_title_slide(cover_ad, findings)
+        assert slide_ad.bullets == ["Alice | 2026-10-06"]
+        assert "Presenter: Alice | 2026-10-06." in slide_ad.notes
+
+        # C. Only institution
+        cover_inst = CoverInfo(
+            title="T",
+            subtitle=None,
+            authors=[],
+            institution="Stanford University",
+            date=None,
+        )
+        slide_inst = build_title_slide(cover_inst, findings)
+        assert slide_inst.bullets == ["Stanford University"]
+        assert "Presenter: Stanford University." in slide_inst.notes
+
+        # D. None exist
+        cover_none = CoverInfo(
+            title="T",
+            subtitle=None,
+            authors=[],
+            institution=None,
+            date=None,
+        )
+        slide_none = build_title_slide(cover_none, findings)
+        assert slide_none.bullets == []
+        assert slide_none.notes == "Presentation: T."
+
+        # E. Explicit subtitle overrides presenter fields in bullets
+        cover_sub = CoverInfo(
+            title="T",
+            subtitle="Custom Subtitle",
+            authors=["Alice"],
+            institution="MIT",
+            date="2026",
+        )
+        slide_sub = build_title_slide(cover_sub, findings)
+        assert slide_sub.bullets == ["Custom Subtitle"]
+        assert "Presenter: Alice | MIT | 2026." in slide_sub.notes
+
+    def test_fallback_deck_starts_with_title_slide(self):
+        """Deterministic fallback deck starts with exactly one title slide matching cover title."""
+        guided_input, findings, citations = sample_inputs()
+        guided_input.cover_info.title = "Fallback Deck Cover Title"
+        guided_input.cover_info.subtitle = None
+        guided_input.cover_info.authors = []
+        guided_input.cover_info.institution = None
+        guided_input.cover_info.date = None
+        evidence_pack = build_evidence_pack(findings, citations)
+
+        deck = build_deterministic_fallback_deck(guided_input, findings, evidence_pack, citations)
+        assert deck.slides[0].layout == "title"
+        assert deck.slides[0].title == "Fallback Deck Cover Title"
+        assert deck.slides[0].bullets == []
+        assert sum(1 for s in deck.slides if s.layout == "title") == 1
+
+    def test_closing_line_computed_counts_and_omitted_when_no_claims(self):
+        """Closing slide uses computed claims counts ('N of M...') and omits line when M is 0."""
+        guided_input, findings, citations = sample_inputs()
+
+        # sample_inputs has 4 claims: 2 verified, 1 unverified, 1 pending
+        deck = build_deterministic_fallback_deck(guided_input, findings, build_evidence_pack(findings, citations), citations)
+        closing = next(s for s in deck.slides if s.layout == "closing")
+        assert any("2 of 4 extracted claims were verified against the source papers." in b for b in closing.bullets)
+
+        # When claims list is empty, verification line is omitted
+        findings_empty = FindingsPacket(topic="No Claims", summaries=[], claims=[])
+        pack_empty = build_evidence_pack(findings_empty, CitationResult(citation_style="apa", citations=[]))
+        deck_empty = build_deterministic_fallback_deck(guided_input, findings_empty, pack_empty)
+        closing_empty = next(s for s in deck_empty.slides if s.layout == "closing")
+        assert not any("extracted claims were verified" in b for b in closing_empty.bullets)
+
+    def test_zero_hallucinated_string_no_longer_appears_in_any_output(self):
+        """Assert 'zero hallucinated' does not appear in any slide text of LLM or fallback decks."""
+        guided_input, findings, citations = sample_inputs()
+        evidence_pack = build_evidence_pack(findings, citations)
+
+        fallback_deck = build_deterministic_fallback_deck(guided_input, findings, evidence_pack, citations)
+        for s in fallback_deck.slides:
+            all_text = " ".join([s.title, s.notes] + s.bullets + s.table_header + [c for r in s.table_rows for c in r])
+            assert "zero hallucinated" not in all_text.lower()
+
+        llm_json = '{"slides": [{"layout": "agenda", "title": "Agenda", "bullets": ["Topic 1"]}]}'
+        llm_deck = build_ppt_structured(guided_input, findings, citations, llm=FakeLLM(response_text=llm_json))
+        for s in llm_deck.slides:
+            all_text = " ".join([s.title, s.notes] + s.bullets + s.table_header + [c for r in s.table_rows for c in r])
+            assert "zero hallucinated" not in all_text.lower()
+
+    def test_agenda_excludes_title_slide(self):
+        """Agenda slide must not list the title slide."""
+        guided_input, findings, citations = sample_inputs()
+        cover_title = guided_input.cover_info.title
+
+        agenda_json = f"""
+        {{
+          "slides": [
+            {{
+              "layout": "agenda",
+              "title": "Agenda",
+              "bullets": [
+                "1. Title",
+                "Title Slide",
+                "{cover_title}",
+                "Problem Statement",
+                "Literature Review"
+              ]
+            }}
+          ]
+        }}
+        """
+        mock_llm = FakeLLM(response_text=agenda_json)
+        structured = build_ppt_structured(guided_input, findings, citations, llm=mock_llm)
+
+        agenda_slide = next(s for s in structured.slides if s.layout == "agenda")
+        assert "1. Title" not in agenda_slide.bullets
+        assert "Title Slide" not in agenda_slide.bullets
+        assert cover_title not in agenda_slide.bullets
+        assert "Problem Statement" in agenda_slide.bullets
+        assert "Literature Review" in agenda_slide.bullets
+
+        # Also verify fallback deck agenda
+        fallback_deck = build_deterministic_fallback_deck(
+            guided_input, findings, build_evidence_pack(findings, citations), citations
+        )
+        fallback_agenda = next(s for s in fallback_deck.slides if s.layout == "agenda")
+        for b in fallback_agenda.bullets:
+            assert "title" not in b.lower()
+            assert cover_title.lower() not in b.lower()
+
+    def test_render_deck_with_real_pptx_renderer_slide_1_is_title_slide(self, tmp_path):
+        """Render the structured deck with real pptx_renderer and assert slide 1 is the title slide."""
+        guided_input, findings, citations = sample_inputs()
+        guided_input.cover_info.title = "Verified Title Render Test"
+        guided_input.cover_info.subtitle = None
+        guided_input.cover_info.authors = []
+        guided_input.cover_info.institution = None
+        guided_input.cover_info.date = None
+
+        mock_llm = FakeLLM(response_text='{"slides": [{"layout": "agenda", "title": "Agenda", "bullets": ["Section A"]}]}')
+        structured = build_ppt_structured(guided_input, findings, citations, llm=mock_llm)
+
+        composer_result = ComposerResult(
+            output_type=OutputType.PPT,
+            title=guided_input.cover_info.title,
+            content="",
+            structured=structured,
+        )
+
+        out_path = str(tmp_path / "deck_render_test.pptx")
+        render_pptx(composer_result, out_path)
+
+        prs = Presentation(out_path)
+        assert len(prs.slides) >= 1
+        slide1 = prs.slides[0]
+        # Slide 1 contains the title
+        slide1_text = [shape.text for shape in slide1.shapes if shape.has_text_frame]
+        assert any("Verified Title Render Test" in txt for txt in slide1_text)

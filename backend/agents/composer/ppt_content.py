@@ -18,6 +18,7 @@ from typing import Any, Optional
 from backend.agents.common.llm_client import GeminiClient
 from backend.schemas.schemas import (
     CitationResult,
+    CoverInfo,
     FigureSpec,
     FindingsPacket,
     FormattedCitation,
@@ -352,7 +353,8 @@ def sanitize_slide(
     evidence_pack: EvidencePack,
 ) -> SlideSpec:
     """Apply text sanitization to all textual fields of a SlideSpec."""
-    title = sanitize_text(slide.title, evidence_pack)
+    # User's cover title must never be rewritten
+    title = slide.title if slide.layout == "title" else sanitize_text(slide.title, evidence_pack)
     bullets = [sanitize_text(b, evidence_pack) for b in slide.bullets if sanitize_text(b, evidence_pack)]
     table_header = [sanitize_text(h, evidence_pack) for h in slide.table_header]
     table_rows = [
@@ -703,6 +705,107 @@ def validate_diagram_nodes_and_edges(
 
 
 # ---------------------------------------------------------------------------
+# Deterministic Slide Builders & Helpers
+# ---------------------------------------------------------------------------
+
+def build_title_slide(
+    cover: CoverInfo | None,
+    findings: FindingsPacket,
+) -> SlideSpec:
+    """
+    Build a deterministic title slide (layout 'title').
+    - Title: user's cover title exactly as given (cover.title), or research topic if empty.
+    - Bullets: [subtitle] if cover.subtitle present, otherwise one line joining whichever
+      of authors, institution, and date exist ('A | B | C'), otherwise no bullets ([]).
+    - Speaker notes: describe the slide factually (title and presenter info), no filler.
+    """
+    raw_cover_title = cover.title.strip() if (cover and cover.title and cover.title.strip()) else ""
+    title = raw_cover_title if raw_cover_title else (findings.topic.strip() if (findings and findings.topic and findings.topic.strip()) else "")
+
+    presenter_parts: list[str] = []
+    if cover:
+        if cover.authors:
+            if isinstance(cover.authors, list):
+                author_str = ", ".join(str(a).strip() for a in cover.authors if str(a).strip())
+            else:
+                author_str = str(cover.authors).strip()
+            if author_str:
+                presenter_parts.append(author_str)
+        if cover.institution and str(cover.institution).strip():
+            presenter_parts.append(str(cover.institution).strip())
+        if cover.date and str(cover.date).strip():
+            presenter_parts.append(str(cover.date).strip())
+
+    bullets: list[str] = []
+    if cover and cover.subtitle and str(cover.subtitle).strip():
+        bullets = [str(cover.subtitle).strip()]
+    elif presenter_parts:
+        bullets = [" | ".join(presenter_parts)]
+
+    if presenter_parts:
+        presenter_desc = " | ".join(presenter_parts)
+        notes = f"Presentation: {title}. Presenter: {presenter_desc}."
+    else:
+        notes = f"Presentation: {title}."
+
+    return SlideSpec(
+        layout="title",
+        title=title,
+        bullets=bullets,
+        notes=notes,
+    )
+
+
+def _is_title_agenda_bullet(bullet: str, cover_title: str = "", topic: str = "") -> bool:
+    """
+    Check if an agenda bullet refers to the title / cover slide.
+    The Agenda must not list the title slide.
+    """
+    b_norm = bullet.strip().lower()
+    b_stripped = re.sub(r"^\d+[\.\)\-:]\s*", "", b_norm).strip()
+    title_terms = {
+        "title",
+        "title slide",
+        "cover",
+        "cover slide",
+        "title & overview",
+        "title and overview",
+        "presentation title",
+    }
+    if b_norm in title_terms or b_stripped in title_terms:
+        return True
+    if b_norm.startswith("title:") or b_stripped.startswith("title:"):
+        return True
+    if b_norm.startswith("cover:") or b_stripped.startswith("cover:"):
+        return True
+    if cover_title:
+        ct_clean = cover_title.strip().lower()
+        if ct_clean and (b_norm == ct_clean or b_stripped == ct_clean):
+            return True
+    if topic:
+        tp_clean = topic.strip().lower()
+        if tp_clean and (b_norm == tp_clean or b_stripped == tp_clean):
+            return True
+    return False
+
+
+def compute_claim_verification_summary(findings: FindingsPacket | None) -> Optional[str]:
+    """
+    Compute claim verification summary line from findings.claims:
+    'N of M extracted claims were verified against the source papers.'
+    Returns None if counts are unavailable or M is 0.
+    """
+    if not findings or not getattr(findings, "claims", None):
+        return None
+    claims = findings.claims
+    m = len(claims)
+    if m == 0:
+        return None
+    n = sum(1 for c in claims if getattr(c, "verification_status", None) == "verified")
+    return f"{n} of {m} extracted claims were verified against the source papers."
+
+
+# ---------------------------------------------------------------------------
 # Deterministic Fallback Deck
 # ---------------------------------------------------------------------------
 
@@ -727,15 +830,8 @@ def build_deterministic_fallback_deck(
 
     slides: list[SlideSpec] = []
 
-    # 1. Title
-    slides.append(
-        SlideSpec(
-            layout="title",
-            title=cover.title,
-            bullets=[cover.subtitle] if cover.subtitle else [],
-            notes=f"Today we present research on {cover.title}.",
-        )
-    )
+    # 1. Title (always exactly one deterministic title slide)
+    slides.append(build_title_slide(cover, findings))
 
     # 2. Agenda
     agenda_bullets = [
@@ -859,7 +955,9 @@ def build_deterministic_fallback_deck(
         closing_bullets.append(f"Literature: {top_c.text[:80].strip()} [{top_c.paper_number}]")
     if res_bullets:
         closing_bullets.append(f"Outcome: {res_bullets[0][:85].strip()}")
-    closing_bullets.append("Summary: All evaluated citations verified with zero hallucinated references.")
+    claim_summary = compute_claim_verification_summary(findings)
+    if claim_summary:
+        closing_bullets.append(claim_summary)
 
     slides.append(
         SlideSpec(
@@ -871,7 +969,11 @@ def build_deterministic_fallback_deck(
     )
 
     # Apply sanitizer to every slide in fallback deck
-    sanitized_slides = [sanitize_slide(s, evidence_pack) for s in slides if s.bullets or s.layout in ("chart", "table", "diagram")]
+    sanitized_slides = [
+        sanitize_slide(s, evidence_pack)
+        for s in slides
+        if s.bullets or s.layout in ("title", "section_divider", "closing", "chart", "table", "diagram")
+    ]
 
     return StructuredContent(
         slides=sanitized_slides,
@@ -1047,6 +1149,10 @@ def _parse_and_validate_llm_json(
         layout = raw_layout if raw_layout in valid_layouts else "bullets"
         title = item.get("title") or "Slide"
 
+        # Suppress title from LLM: exactly one title slide will be prepended deterministically
+        if layout == "title":
+            continue
+
         # Suppress chart or table from LLM: they will be generated deterministically
         if layout in ("chart", "table"):
             continue
@@ -1057,6 +1163,14 @@ def _parse_and_validate_llm_json(
 
         raw_bullets = item.get("bullets") or []
         bullets = [str(b).strip() for b in raw_bullets if str(b).strip()] if isinstance(raw_bullets, list) else []
+
+        if layout == "agenda":
+            cover_title_val = guided_input.cover_info.title if (guided_input and guided_input.cover_info) else ""
+            topic_val = findings.topic if findings else ""
+            bullets = [
+                b for b in bullets
+                if not _is_title_agenda_bullet(b, cover_title=cover_title_val, topic=topic_val)
+            ]
 
         raw_claims = item.get("claim_ids") or []
         claim_ids = [str(c).strip() for c in raw_claims if str(c).strip() in evidence_pack.verified_claim_ids] if isinstance(raw_claims, list) else []
@@ -1194,11 +1308,16 @@ def _parse_and_validate_llm_json(
 
         validated_slides.append(sanitized_spec)
 
+    # 0. Deterministic Title slide as slide 1 (ignore/replace any LLM title slide)
+    title_slide = build_title_slide(guided_input.cover_info, findings)
+    validated_slides = [s for s in validated_slides if s.layout != "title"]
+    validated_slides.insert(0, title_slide)
+
     # 1. Ensure Contradictions slide is present if findings.contradiction_details exist
     contra_slide = build_contradictions_slide(findings, evidence_pack)
     if contra_slide:
         # Insert after literature slides (index ~4)
-        lit_indices = [i for i, s in enumerate(validated_slides) if "literature" in s.title.lower()]
+        lit_indices = [i for i, s in enumerate(validated_slides) if s.layout != "title" and "literature" in s.title.lower()]
         insert_pos = (max(lit_indices) + 1) if lit_indices else min(4, len(validated_slides))
         validated_slides.insert(insert_pos, contra_slide)
 
@@ -1265,7 +1384,9 @@ def _parse_and_validate_llm_json(
     if pres.own_results_summary:
         first_res = re.split(r"[.\n]+", pres.own_results_summary)[0].strip()
         closing_bullets.append(f"System outcome: {first_res[:85].strip()}")
-    closing_bullets.append("Summary: All evaluated citations verified with zero hallucinated references.")
+    claim_summary = compute_claim_verification_summary(findings)
+    if claim_summary:
+        closing_bullets.append(claim_summary)
 
     validated_slides.append(
         SlideSpec(
@@ -1280,7 +1401,7 @@ def _parse_and_validate_llm_json(
     final_slides = [
         sanitize_slide(s, evidence_pack)
         for s in validated_slides
-        if s.bullets or s.layout in ("chart", "table", "diagram")
+        if s.bullets or s.layout in ("title", "section_divider", "closing", "chart", "table", "diagram")
     ]
 
     return StructuredContent(
